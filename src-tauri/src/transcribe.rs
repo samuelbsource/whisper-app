@@ -91,7 +91,13 @@ pub fn run(
         params.set_progress_callback_safe(progress);
     }
     if let Some(cancel) = opts.cancel.clone() {
-        params.set_abort_callback_safe(move || cancel.load(Ordering::Relaxed));
+        // whisper-rs 0.16 bug: `set_abort_callback_safe` stores the closure double-boxed but calls it through
+        // `trampoline::<F>`, so a plain closure is read from the wrong memory and "aborts" on every call
+        // (whisper then reports "failed to encode", error -6). Passing the callback already boxed as
+        // `Box<dyn FnMut() -> bool>` makes the pointer cast read the right object. Covered by the ignored
+        // test `abort_callback_only_aborts_when_asked`.
+        let abort: Box<dyn FnMut() -> bool> = Box::new(move || cancel.load(Ordering::Relaxed));
+        params.set_abort_callback_safe::<_, Box<dyn FnMut() -> bool>>(Some(abort));
     }
 
     // whisper.cpp refuses very short inputs, so pad them with silence.
@@ -188,6 +194,38 @@ fn srt_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use whisper_rs::WhisperContextParameters;
+
+    /// Regression test for "failed to encode (-6)" on file transcription: whisper-rs 0.16's
+    /// `set_abort_callback_safe` read the wrong memory and reported "abort" on every call.
+    /// Needs a real model, so it is ignored by default:
+    ///   $env:WW_TEST_MODEL = "C:\path\ggml-base.bin"; cargo test --lib -- --ignored
+    #[test]
+    #[ignore = "needs a model file: set WW_TEST_MODEL"]
+    fn abort_callback_only_aborts_when_asked() {
+        let Ok(path) = std::env::var("WW_TEST_MODEL") else {
+            panic!("set WW_TEST_MODEL to a ggml model file");
+        };
+        let ctx = WhisperContext::new_with_params(&path, WhisperContextParameters::default())
+            .expect("model loads");
+        let profile = Profile {
+            beam_size: 1,
+            ..Profile::default()
+        };
+        let silence = vec![0.0f32; SAMPLE_RATE * 2];
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let options = |cancel: &Arc<AtomicBool>| RunOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        run(&ctx, &profile, &silence, options(&cancel))
+            .expect("must not abort while the cancel flag is false");
+
+        cancel.store(true, Ordering::Relaxed);
+        let err = run(&ctx, &profile, &silence, options(&cancel)).expect_err("must abort");
+        assert!(err.to_string().contains("Cancelled"), "got: {err}");
+    }
 
     fn seg(start_ms: i64, end_ms: i64, text: &str) -> Segment {
         Segment {
